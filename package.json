@@ -1,7 +1,9 @@
 {
   "name": "rahina",
-  "private": true,
   "version": "0.1.0",
+  "description": "A winter-night browser brawler. Personal hobby project.",
+  "license": "MIT",
+  "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -1,25 +1,38 @@
 # Rähinä
 
-A browser brawler set behind a snack kiosk on a winter night. An original game in the spirit of
-late-90s arena brawlers, with its own fighters, moves, art and sound. Everything you see and hear is
-made in code, so there are no image or audio files.
+**Play it: https://jhelm-mktg.github.io/rahina/**
 
-## Run it
+A browser brawler set behind a snack kiosk on a winter night, for one player against bots, two on one
+keyboard, or two online.
+
+> **About this repo**
+>
+> This is a personal hobby project for testing Claude Code and trying out how things work. It has
+> nothing to do with marketing, and it is not client work, a product or a service.
+>
+> It is an original game in the spirit of late-90s arena brawlers. The name, fighters, moves, art,
+> sound and code were made for this project. It is not affiliated with or endorsed by any other game,
+> and no infringement is intended.
+>
+> Free to use, change and share under the [MIT License](LICENSE). It comes as is, with no warranty.
+
+Everything you see and hear is made in code, so there are no image or audio files.
+
+## Run it on your own computer
 
     npm install
     npm run dev
 
 Then open http://localhost:5173.
 
-`npm test` runs the fight and netcode checks. `npm run build` puts the finished game in `dist/`,
-which can be uploaded to any static web host.
+`npm test` runs the fight and netcode checks. `npm run build` puts the finished game in `dist/`.
+Every push to `main` runs the tests and then updates the live game.
 
 ## Playing online
 
 One player hosts and sends the invite link or the five-letter code. The two browsers find each other
 through PeerJS' free public matchmaking server, then talk directly to each other. That means:
 
-- the game must be on a web address both players can open (localhost only works on your own computer)
 - each player's IP address is visible to the matchmaking server and to the other player
 - some strict networks block direct connections; a relay (TURN) server would fix that
 
