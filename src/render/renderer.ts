@@ -1,8 +1,9 @@
-import { ROSTER, projHalfWidth } from '../sim/data';
+import { ITEM, ROSTER, moveOf, projDepth, projHalfWidth, PROJ } from '../sim/data';
+import { activeHit, attackBox, bodyBox } from '../sim/engine';
 import { GUARD_MAX, MP_MAX, WINS_NEEDED, WORLD_W, type Fighter, type Item, type Proj, type SimEvent, type World } from '../sim/types';
 import { Arena, DEPTH, GROUND_Y, VIEW_H, VIEW_W } from './arena';
 import { play } from './audio';
-import { ACCENT, drawPortrait, drawPuppet, easePose, restPose, wantedPose, type Pose } from './puppet';
+import { ACCENT, bodyPoints, drawPortrait, drawPuppet, drawShovel, easePose, restPose, wantedPose, type Pose } from './puppet';
 
 type C2D = CanvasRenderingContext2D;
 
@@ -14,6 +15,8 @@ interface Bit {
   life: number; max: number; size: number; grow: number; color: string;
   shape: 'dot' | 'shard' | 'star' | 'ring' | 'puff'; spin: number;
 }
+
+interface Swipe { kind: number; pts: { x: number; y: number; z: number }[]; idle: number }
 
 export interface ViewOptions {
   /** which slots are played by people, with their labels */
@@ -30,6 +33,10 @@ export class Renderer {
   private lastSt = new Map<number, string>();
   private bits: Bit[] = [];
   private trails = new Map<number, { x: number; z: number }[]>();
+  private swipes = new Map<number, Swipe>();
+  private words: { x: number; y: number; z: number; text: string; color: string; life: number }[] = [];
+  /** draws the exact areas the rules use for hitting and being hit */
+  showAreas = localStorage.getItem('rahina-areas') === '1';
 
   constructor(private el: HTMLCanvasElement) {
     this.c = el.getContext('2d')!;
@@ -51,6 +58,8 @@ export class Renderer {
     this.lastSt.clear();
     this.bits = [];
     this.trails.clear();
+    this.swipes.clear();
+    this.words = [];
     this.cam = WORLD_W / 2 - VIEW_W / 2;
   }
 
@@ -79,16 +88,16 @@ export class Renderer {
       const mid = { x: e.x, y: e.y + 52, z: e.z };
       switch (e.k) {
         case 'hit':
-          this.one(mid, { size: 22, life: 9, max: 9, color: '#fff3c0' });
-          this.burst(mid, 6, { speed: 4, color: '#ffe08a', life: 13, size: 3 });
+          this.one(e, { size: 22, life: 9, max: 9, color: '#fff3c0' });
+          this.burst(e, 6, { speed: 4, color: '#ffe08a', life: 13, size: 3 });
           this.shake = Math.max(this.shake, 2);
           break;
         case 'heavy': case 'burn': case 'shatter':
-          this.one(mid, { size: 40, life: 12, max: 12, color: '#ffffff' });
-          this.one(mid, { shape: 'ring', size: 14, grow: 5, life: 13, max: 13, color: '#ffe08a' });
-          this.burst(mid, 12, { speed: 6.5, color: '#ffd15c', life: 20, size: 4 });
-          if (e.k === 'burn') this.burst(mid, 16, { speed: 3.4, up: 2.4, g: -0.05, color: '#ff7a2e', life: 32, size: 7, shape: 'puff' });
-          if (e.k === 'shatter') this.burst(mid, 22, { speed: 7, up: 2, color: '#c9f4ff', life: 34, size: 8, shape: 'shard' });
+          this.one(e, { size: 40, life: 12, max: 12, color: '#ffffff' });
+          this.one(e, { shape: 'ring', size: 14, grow: 5, life: 13, max: 13, color: '#ffe08a' });
+          this.burst(e, 12, { speed: 6.5, color: '#ffd15c', life: 20, size: 4 });
+          if (e.k === 'burn') this.burst(e, 16, { speed: 3.4, up: 2.4, g: -0.05, color: '#ff7a2e', life: 32, size: 7, shape: 'puff' });
+          if (e.k === 'shatter') this.burst(e, 22, { speed: 7, up: 2, color: '#c9f4ff', life: 34, size: 8, shape: 'shard' });
           this.shake = Math.max(this.shake, 6);
           break;
         case 'freeze':
@@ -98,11 +107,21 @@ export class Renderer {
           this.burst(mid, 12, { speed: 4, color: '#c9f4ff', life: 24, size: 6, shape: 'shard' });
           break;
         case 'block':
-          this.one(mid, { shape: 'ring', size: 10, grow: 3, life: 9, max: 9, color: '#bcd8ff' });
+          this.one(e, { shape: 'ring', size: 8, grow: 3, life: 9, max: 9, color: '#bcd8ff' });
+          this.burst(e, 4, { speed: 3, color: '#bcd8ff', life: 10, size: 3 });
+          break;
+        case 'parry':
+          this.one(e, { size: 52, life: 14, max: 14, color: '#ffffff' });
+          this.one(e, { size: 34, life: 18, max: 18, color: '#8fe9ff' });
+          this.one(e, { shape: 'ring', size: 12, grow: 8, life: 16, max: 16, color: '#8fe9ff' });
+          this.burst(e, 14, { speed: 8, color: '#d8f8ff', life: 20, size: 4 });
+          this.words.push({ x: e.x, y: e.y + 40, z: e.z, text: 'Parry!', color: '#8fe9ff', life: 44 });
+          this.shake = Math.max(this.shake, 5);
           break;
         case 'guardbreak':
-          this.one(mid, { shape: 'ring', size: 14, grow: 7, life: 16, max: 16, color: '#ff6b6b' });
-          this.burst(mid, 14, { speed: 6, color: '#ffb3b3', life: 22, size: 5, shape: 'shard' });
+          this.one(e, { shape: 'ring', size: 14, grow: 7, life: 16, max: 16, color: '#ff6b6b' });
+          this.words.push({ x: e.x, y: e.y + 40, z: e.z, text: 'Guard broken', color: '#ff8f86', life: 44 });
+          this.burst(e, 14, { speed: 6, color: '#ffb3b3', life: 22, size: 5, shape: 'shard' });
           this.shake = Math.max(this.shake, 5);
           break;
         case 'thud': case 'land': case 'step': case 'jump': {
@@ -117,8 +136,17 @@ export class Renderer {
         case 'break':
           this.burst({ x: e.x, y: e.y + 20, z: e.z }, 16, { speed: 6, up: 2, color: '#c08a4e', life: 34, size: 9, shape: 'shard' });
           break;
-        case 'eat':
-          this.burst(mid, 10, { speed: 2, up: 2, g: -0.03, color: '#9df0b0', life: 34, size: 4 });
+        case 'sausage': case 'coffee': case 'salmiakki': {
+          const [text, color] = e.k === 'sausage' ? ['+30 health', '#9df0b0'] : e.k === 'coffee' ? ['+Energy', '#8fcfff'] : ['Hits harder!', '#d9a6ff'];
+          this.burst(mid, 14, { speed: 2, up: 2, g: -0.03, color, life: 34, size: 4 });
+          this.words.push({ x: e.x, y: e.y + 112, z: e.z, text, color, life: 60 });
+          break;
+        }
+        case 'spawn_blast':
+          this.burst({ x: e.x, y: 30, z: e.z }, 26, { speed: 8, up: 3, color: '#ffd15c', life: 26, size: 6 });
+          this.burst({ x: e.x, y: 30, z: e.z }, 20, { speed: 5, up: 3, g: -0.05, color: '#ff7a2e', life: 36, size: 13, shape: 'puff' });
+          this.burst({ x: e.x, y: 40, z: e.z }, 14, { speed: 3, up: 3, g: -0.06, color: '#4a4350', life: 60, size: 14, shape: 'puff' });
+          this.shake = Math.max(this.shake, 14);
           break;
         case 'sizzle':
           this.burst(e, 4, { speed: 1.3, up: 1.6, g: -0.03, color: '#e9eef5', life: 24, size: 6, shape: 'puff' });
@@ -155,9 +183,10 @@ export class Renderer {
       let p = this.poses.get(f.slot);
       if (!p || (this.lastSt.get(f.slot) === 'dead' && f.st === 'idle')) { p = restPose(f.kind); this.poses.set(f.slot, p); }
       if (f.st !== 'frozen' && f.stop === 0) {
-        const want = wantedPose(f, time, cheer);
+        const want = wantedPose(f, time, cheer, f.held > 0 && !this.armed(w, f));
         easePose(p, want.p, want.k);
       }
+      this.swipe(w, f, p);
       this.lastSt.set(f.slot, f.st);
       if (f.burn > 0 && f.hp > 0 && Math.random() < 0.5) {
         this.burst({ x: f.x + (Math.random() - 0.5) * 26, y: f.y + 20 + Math.random() * 50, z: f.z + 1 }, 1, { speed: 0.6, up: 1.8, g: -0.05, color: Math.random() < 0.5 ? '#ff7a2e' : '#ffc34d', life: 20, size: 7, shape: 'puff' });
@@ -166,6 +195,11 @@ export class Renderer {
     for (const p of w.projs) {
       if (p.k === 'stone' && Math.random() < 0.4) this.burst({ x: p.x, y: p.y + 8, z: p.z }, 1, { speed: 0.5, up: 1, g: -0.03, color: '#ff9d4d', life: 14, size: 4, shape: 'puff' });
     }
+    for (const f of w.fighters) {
+      if (f.pow > 0 && f.hp > 0 && Math.random() < 0.3) this.burst({ x: f.x + (Math.random() - 0.5) * 34, y: f.y + 10 + Math.random() * 70, z: f.z + 1 }, 1, { speed: 0.4, up: 1.6, g: -0.03, color: '#c07bff', life: 24, size: 5 });
+    }
+    for (const t of this.words) { t.life--; t.y += 0.6; }
+    this.words = this.words.filter((t) => t.life > 0);
     for (const b of this.bits) {
       b.life--; b.x += b.vx; b.y += b.vy; b.vy -= b.g; b.vx *= 0.95; b.size += b.grow;
       if (b.y < 0) { b.y = 0; b.vy *= -0.3; }
@@ -184,13 +218,15 @@ export class Renderer {
 
     for (const p of w.projs) if (p.k === 'hole' || p.k === 'shock' || p.k === 'crack') this.drawFloorProj(p, time);
 
+    this.drawLanes(w);
     const things: { z: number; draw: () => void }[] = [];
     for (const f of w.fighters) things.push({ z: f.z + (f.st === 'dead' || f.st === 'down' ? -6 : 0), draw: () => this.drawFighter(w, f, time, v) });
-    for (const p of w.projs) if (p.k === 'stone' || p.k === 'ball' || p.k === 'steam') things.push({ z: p.z + 1, draw: () => this.drawAirProj(p, time) });
+    for (const p of w.projs) if (p.k === 'stone' || p.k === 'ball' || p.k === 'steam' || p.k === 'blast') things.push({ z: p.z + 1, draw: () => this.drawAirProj(p, time) });
     for (const i of w.items) if (i.st !== 'held') things.push({ z: i.z, draw: () => this.drawItem(i) });
     things.sort((a, b) => a.z - b.z);
     for (const t of things) t.draw();
     this.drawBits();
+    if (this.showAreas) this.drawAreas(w);
     c.restore();
     this.arena.front(c, this.cam, time);
     if (v.hud) this.drawHud(w, time, v);
@@ -210,6 +246,85 @@ export class Renderer {
     }
     const cam = Math.max(0, Math.min(WORLD_W - VIEW_W, want - VIEW_W / 2));
     this.cam += (cam - this.cam) * 0.08;
+  }
+
+  /** Holding a weapon in one hand, as opposed to carrying something overhead. */
+  private armed(w: World, f: Fighter) {
+    const it = f.held ? w.items.find((i) => i.id === f.held) : undefined;
+    return !!it && ITEM[it.k].use === 'weapon';
+  }
+
+  /** Remembers where the striking hand, foot or tool has been, so the swing leaves a visible arc. */
+  private swipe(w: World, f: Fighter, p: Pose) {
+    let s = this.swipes.get(f.slot);
+    if (!s) { s = { kind: f.kind, pts: [], idle: 0 }; this.swipes.set(f.slot, s); }
+    s.kind = f.kind;
+    const hit = f.st === 'attack' ? moveOf(f).hits?.[0] : undefined;
+    const spinning = f.kind === 3 && f.move === 's1';
+    if (f.stop > 0) return;
+    if (hit && !spinning && f.t >= hit.from - 2 && (f.t < hit.from || activeHit(f))) {
+      if (f.t === hit.from - 2) s.pts = [];
+      const b = bodyPoints(f.kind, p, f.y === 0, this.armed(w, f));
+      const ends = [b.handF, b.handB, b.footF, b.footB];
+      if (b.tool) ends.push(b.tool);
+      const tip = ends.reduce((a, q) => (q[0] > a[0] ? q : a));
+      s.pts.push({ x: f.x + tip[0] * f.face, y: f.y + tip[1], z: f.z });
+      if (s.pts.length > 7) s.pts.shift();
+    } else if (s.pts.length) s.pts.shift();
+  }
+
+  private drawSwipe(f: Fighter) {
+    const s = this.swipes.get(f.slot);
+    if (!s || s.pts.length < 2) return;
+    const c = this.c;
+    c.lineCap = 'round';
+    for (const [w, color] of [[15, ACCENT[s.kind]], [6, '#ffffff']] as const) {
+      c.strokeStyle = color;
+      for (let i = 1; i < s.pts.length; i++) {
+        const k = i / (s.pts.length - 1);
+        const [ax, ay] = this.at(s.pts[i - 1]), [bx, by] = this.at(s.pts[i]);
+        c.globalAlpha = 0.6 * k; c.lineWidth = w * k + 1;
+        c.beginPath(); c.moveTo(ax, ay); c.lineTo(bx, by); c.stroke();
+      }
+    }
+    c.globalAlpha = 1;
+  }
+
+  /** A red ring under enemies who are level with a player, since depth is the hardest thing to judge. */
+  private drawLanes(w: World) {
+    const c = this.c;
+    for (const e of w.fighters) {
+      if (e.hp <= 0 || e.st === 'down') continue;
+      const lined = w.fighters.some((f) => f.slot < w.cfg.players.length && f.hp > 0 && f.team !== e.team && Math.abs(f.z - e.z) <= 15 && Math.abs(f.x - e.x) < 190);
+      if (!lined) continue;
+      c.fillStyle = 'rgba(255,82,70,.28)'; c.strokeStyle = 'rgba(255,82,70,.95)'; c.lineWidth = 2.5;
+      c.beginPath(); c.ellipse(e.x, GROUND_Y + e.z * DEPTH + 1, 34, 11.5, 0, 0, 7); c.fill(); c.stroke();
+    }
+  }
+
+  /** Blue: can be hit. Red: hits right now. Orange: projectile or explosion. The ellipse shows depth reach. */
+  private drawAreas(w: World) {
+    const c = this.c;
+    const box = (x0: number, x1: number, y0: number, y1: number, z: number, deep: number, color: string) => {
+      const g = GROUND_Y + z * DEPTH;
+      c.strokeStyle = color; c.fillStyle = color; c.lineWidth = 2;
+      c.globalAlpha = 0.2; c.fillRect(x0, g - y1, x1 - x0, y1 - y0);
+      c.globalAlpha = 1; c.strokeRect(x0, g - y1, x1 - x0, y1 - y0);
+      if (deep) { c.setLineDash([5, 4]); c.strokeRect(x0, g - deep * DEPTH, x1 - x0, deep * DEPTH * 2); c.setLineDash([]); }
+    };
+    for (const f of w.fighters) {
+      if (f.hp <= 0) continue;
+      const safe = f.inv > 0 || f.st === 'down' || f.st === 'getup';
+      const b = bodyBox(f);
+      box(b.x0, b.x1, b.y0, b.y1, f.z, 0, safe ? '#9aa7bd' : '#58b6ff');
+      const a = attackBox(f);
+      if (a) box(a.x0, a.x1, a.y0, a.y1, f.z, a.z, '#ff3b30');
+    }
+    for (const p of w.projs) {
+      const h = projHalfWidth(p.k, p.t);
+      if (p.t >= PROJ[p.k].arm) box(p.x - h, p.x + h, p.y, p.y + PROJ[p.k].h, p.z, projDepth(p.k, p.t), '#ff9f43');
+    }
+    for (const i of w.items) if (i.st === 'thrown') box(i.x - ITEM[i.k].w, i.x + ITEM[i.k].w, i.y, i.y + ITEM[i.k].h, i.z, 17, '#ff9f43');
   }
 
   private at(o: { x: number; y: number; z: number }): [number, number] {
@@ -246,11 +361,14 @@ export class Renderer {
       time, flash: struck && f.stop > 4, grounded: f.y === 0,
       variant: w.fighters.filter((q) => q.kind === f.kind && q.slot < f.slot).length,
       spin: f.kind === 3 && f.st === 'attack' && f.move === 's1' && f.t < 50,
+      weapon: this.armed(w, f),
     });
+    if (f.st === 'block') this.drawGuard(f);
     c.restore();
     c.globalAlpha = 1;
+    this.drawSwipe(f);
 
-    if (f.held) {
+    if (f.held && !this.armed(w, f)) {
       const it = w.items.find((i) => i.id === f.held);
       if (it) this.drawItem(it);
     }
@@ -260,6 +378,20 @@ export class Renderer {
       for (let i = 0; i < 3; i++) { const a = f.t * 0.55 + i * 2.1; c.beginPath(); c.ellipse(x, y - 24 - i * 18, 46, 11, 0, a, a + 1.7); c.stroke(); }
     }
     if (f.hp > 0 && v.hud) this.drawTag(f, x, y, person ? v.labels[f.slot] ?? '' : '');
+  }
+
+  /** A curved shield: it thins as the guard wears down, and glows while a hit would be parried. */
+  private drawGuard(f: Fighter) {
+    const c = this.c;
+    const left = Math.max(0, f.guard) / GUARD_MAX;
+    c.lineCap = 'round';
+    if (f.parry > 0) {
+      c.strokeStyle = 'rgba(143,233,255,.55)'; c.lineWidth = 15;
+      c.beginPath(); c.ellipse(4, -48, 30, 48, 0, -1.05, 1.05); c.stroke();
+    }
+    c.strokeStyle = f.parry > 0 ? '#ffffff' : left > 0.35 ? 'rgba(169,208,255,.9)' : 'rgba(255,143,134,.95)';
+    c.lineWidth = 2 + left * 5;
+    c.beginPath(); c.ellipse(4, -48, 30, 48, 0, -1.05, 1.05); c.stroke();
   }
 
   private drawTag(f: Fighter, x: number, y: number, label: string) {
@@ -273,6 +405,7 @@ export class Renderer {
       c.font = `700 14px ${FONT}`; c.textAlign = 'center'; c.textBaseline = 'alphabetic';
       c.lineWidth = 3.5; c.strokeStyle = '#0d1526'; c.strokeText(label, x, top - 6); c.fillText(label, x, top - 6);
     }
+    if (f.pow > 0) { c.fillStyle = '#0d1526'; c.fillRect(x - 24, top + 11, 48, 5); c.fillStyle = '#c07bff'; c.fillRect(x - 22, top + 12, 44 * (f.pow / 480), 3); }
     if (f.st === 'block' || f.guard < GUARD_MAX * 0.6) {
       c.fillStyle = '#0d1526'; c.fillRect(x - 24, top + 6, 48, 5);
       c.fillStyle = '#a9d0ff'; c.fillRect(x - 22, top + 7, 44 * (Math.max(0, f.guard) / GUARD_MAX), 3);
@@ -333,6 +466,22 @@ export class Renderer {
   private drawAirProj(p: Proj, time: number) {
     const c = this.c;
     const [x, y] = this.at(p);
+    if (p.k === 'steam' || p.k === 'blast') {
+      // The ring on the ground marks how far it reaches.
+      const r = projHalfWidth(p.k, p.t), d = projDepth(p.k, p.t) * DEPTH;
+      c.globalAlpha = Math.min(1, p.life / 14); c.strokeStyle = p.k === 'blast' ? '#ffb23e' : '#ffffff'; c.lineWidth = 3;
+      c.fillStyle = p.k === 'blast' ? 'rgba(255,120,40,.35)' : 'rgba(255,255,255,.16)';
+      c.beginPath(); c.ellipse(p.x, GROUND_Y + p.z * DEPTH, r, d, 0, 0, 7); c.fill(); c.stroke(); c.globalAlpha = 1;
+    }
+    if (p.k === 'blast') {
+      const g = Math.min(1, p.t / 5), a = p.life / 16;
+      for (const [r, color] of [[74, '#ff6a26'], [56, '#ffb23e'], [34, '#fff3c0']] as const) {
+        c.globalAlpha = a; c.fillStyle = color;
+        c.beginPath(); c.arc(x, y - 46, r * (0.45 + 0.55 * g), 0, 7); c.fill();
+      }
+      c.globalAlpha = 1;
+      return;
+    }
     if (p.k === 'steam') {
       const a = Math.min(1, p.life / 26) * Math.min(1, p.t / 5);
       const spread = Math.min(1, p.t / 10);
@@ -371,7 +520,9 @@ export class Renderer {
   private drawItem(it: Item) {
     const c = this.c;
     const [x, y] = this.at(it);
-    if (it.st !== 'held') this.shadow(it.x, it.z, it.y, it.k === 'crate' ? 26 : 14);
+    if (it.st !== 'held') this.shadow(it.x, it.z, it.y, ITEM[it.k].w + 4);
+    // Food blinks before it disappears.
+    if (ITEM[it.k].use === 'food' && it.t > 720 && Math.floor(it.t / 8) % 2) return;
     c.save(); c.translate(x, y); c.lineJoin = 'round';
     if (it.k === 'crate') {
       if (it.st === 'thrown') { c.translate(0, -19); c.rotate(it.t * 0.2); c.translate(0, 19); }
@@ -381,6 +532,32 @@ export class Renderer {
       c.strokeStyle = '#e0b277'; c.lineWidth = 5; c.beginPath(); c.moveTo(-16, -34); c.lineTo(16, -4); c.stroke();
       if (it.hp < 3) { c.strokeStyle = '#141a2c'; c.lineWidth = 2; c.beginPath(); c.moveTo(-8, -37); c.lineTo(-2, -24); c.lineTo(-10, -14); if (it.hp < 2) { c.moveTo(18, -8); c.lineTo(6, -14); c.lineTo(9, -26); } c.stroke(); }
       c.fillStyle = '#f2f7fd'; c.fillRect(-20, -41, 40, 5);
+    } else if (it.k === 'gas') {
+      if (it.st === 'thrown') { c.translate(0, -18); c.rotate(it.t * 0.22); c.translate(0, 18); }
+      c.strokeStyle = '#141a2c'; c.lineWidth = 3.2; c.fillStyle = '#8d98a8';
+      c.beginPath(); c.roundRect(-6, -40, 12, 9, 3); c.fill(); c.stroke();
+      c.fillStyle = it.hp < 2 && Math.floor(it.t / 5) % 2 ? '#ffd15c' : '#e2542f';
+      c.beginPath(); c.roundRect(-14, -34, 28, 34, 9); c.fill(); c.stroke();
+      c.fillStyle = 'rgba(255,255,255,.4)'; c.beginPath(); c.roundRect(-10, -29, 5, 22, 2.5); c.fill();
+      // Flame sign
+      c.fillStyle = '#fff3c0'; c.beginPath(); c.moveTo(3, -25); c.quadraticCurveTo(11, -15, 4, -8); c.quadraticCurveTo(-5, -9, -2, -17); c.quadraticCurveTo(1, -17, 3, -25); c.fill();
+    } else if (it.k === 'shovel') {
+      if (it.st === 'thrown') { c.translate(0, -8); c.rotate(it.t * 0.35); c.translate(0, -16); }
+      else { c.translate(-20, -7); c.rotate(-1.35); }
+      drawShovel(c);
+    } else if (it.k === 'coffee') {
+      c.strokeStyle = '#141a2c'; c.lineWidth = 3;
+      c.beginPath(); c.arc(11, -11, 6, -1.4, 1.4); c.stroke();
+      c.fillStyle = '#f2f5fa'; c.beginPath(); c.moveTo(-11, -20); c.lineTo(11, -20); c.lineTo(8, 0); c.lineTo(-8, 0); c.closePath(); c.fill(); c.stroke();
+      c.fillStyle = '#2f6fd0'; c.fillRect(-9, -13, 18, 4);
+      c.fillStyle = '#5a3420'; c.beginPath(); c.ellipse(0, -20, 10, 3.4, 0, 0, 7); c.fill(); c.stroke();
+      c.strokeStyle = 'rgba(255,255,255,.8)'; c.lineWidth = 2.4; c.lineCap = 'round';
+      for (const q of [-4, 4]) { const s = Math.sin(it.t * 0.09 + q) * 3; c.beginPath(); c.moveTo(q, -27); c.quadraticCurveTo(q + s, -33, q - s, -40); c.stroke(); }
+    } else if (it.k === 'salmiakki') {
+      c.fillStyle = 'rgba(192,123,255,.35)'; c.beginPath(); c.arc(0, -13, 19 + Math.sin(it.t * 0.12) * 2, 0, 7); c.fill();
+      c.lineWidth = 3; c.strokeStyle = '#e9d5ff'; c.fillStyle = '#1b1722';
+      c.beginPath(); c.moveTo(0, -26); c.lineTo(12, -13); c.lineTo(0, 0); c.lineTo(-12, -13); c.closePath(); c.fill(); c.stroke();
+      c.strokeStyle = '#8a7a9c'; c.lineWidth = 2; c.beginPath(); c.moveTo(0, -20); c.lineTo(6.5, -13); c.lineTo(0, -6); c.lineTo(-6.5, -13); c.closePath(); c.stroke();
     } else {
       c.translate(0, -8); c.rotate(-0.25);
       c.lineCap = 'round'; c.strokeStyle = '#141a2c'; c.lineWidth = 15; c.beginPath(); c.moveTo(-12, 0); c.quadraticCurveTo(0, 6, 12, 0); c.stroke();
@@ -405,6 +582,13 @@ export class Renderer {
       } else if (b.shape === 'shard') {
         c.save(); c.translate(x, y); c.rotate(b.spin + b.life * 0.2); c.fillRect(-b.size / 2, -b.size / 5, b.size, b.size / 2.5); c.restore();
       } else { c.beginPath(); c.arc(x, y, b.shape === 'puff' ? b.size * (1.4 - a * 0.6) : b.size * a, 0, 7); c.fill(); }
+    }
+    c.globalAlpha = 1;
+    c.textAlign = 'center'; c.textBaseline = 'alphabetic';
+    for (const t of this.words) {
+      const [x, y] = this.at(t);
+      c.globalAlpha = Math.min(1, t.life / 14);
+      this.text(t.text, x, y, 21, t.color);
     }
     c.globalAlpha = 1;
   }

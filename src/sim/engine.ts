@@ -1,7 +1,7 @@
-import { PROJ, ROSTER, projHalfWidth } from './data';
+import { ITEM, PROJ, ROSTER, moveOf, projDepth, projHalfWidth } from './data';
 import {
   A, B, D, GRAVITY, GUARD_MAX, J, L, MP_MAX, R, U, WINS_NEEDED, WORLD_W, WORLD_Z,
-  type Fighter, type HitDef, type HitInfo, type Item, type MatchConfig, type Proj, type ProjKind,
+  type Fighter, type HitDef, type HitInfo, type Item, type ItemKind, type MatchConfig, type Proj, type ProjKind,
   type SimEvent, type World,
 } from './types';
 
@@ -9,6 +9,12 @@ import {
 // Only + - * / and Math.min/max/abs/floor/imul are allowed. No Math.random, no Date, no Math.sin/pow.
 
 type Out = SimEvent[];
+
+/** A block pressed at most this many frames before the hit is a parry. */
+const PARRY = 10;
+/** After blocking, wait this long before a new block can parry, so mashing Block does not work. */
+const PARRY_WAIT = 30;
+const POWER_TIME = 480;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
@@ -49,6 +55,7 @@ function makeFighter(slot: number, kind: number, team: number, bot: boolean, x: 
     slot, kind, team, bot, x, y: 0, z, vx: 0, vy: 0, vz: 0, face: x < WORLD_W / 2 ? 1 : -1,
     st: 'idle', t: 0, move: '', hitIdx: -1, hitMask: 0,
     hp: ROSTER[kind].hp, mp: 500, guard: GUARD_MAX, stun: 0, hits: 0, hitsT: 0, bounced: 0, inv: 0, stop: 0, burn: 0, held: 0,
+    parry: 0, parryCd: 0, leapt: 0, pow: 0,
     inp: 0, prev: 0, buf: 0, jbuf: 0, bbuf: 0, seq: 0, seqDir: 0, seqT: 0, cmd: 0, cmdDir: 0, cmdT: 0,
     tapDir: 0, tapT: 0, runDir: 0, aiT: 0, aiIn: 0,
   };
@@ -85,11 +92,25 @@ function startRound(s: World) {
     }
     s.fighters.push(makeFighter(i, kind, team, !human, x, z));
   }
-  for (let i = 0; i < 2; i++) dropCrate(s, WORLD_W / 2 + (i === 0 ? -330 : 330), 30 + rand(s) * 90, 0);
+  // The same thing on both sides, so nobody starts with an advantage.
+  const roll = rand(s);
+  const first: ItemKind = roll < 0.5 ? 'crate' : roll < 0.75 ? 'shovel' : 'gas';
+  const z = 30 + rand(s) * 90;
+  for (const side of [-330, 330]) addItem(s, first, WORLD_W / 2 + side, z, 0);
 }
 
-function dropCrate(s: World, x: number, z: number, y: number) {
-  s.items.push({ id: s.nid++, k: 'crate', x, y, z, vx: 0, vy: 0, vz: 0, st: 'ground', holder: -1, team: -1, hp: 3, mask: 0, t: 0 });
+function addItem(s: World, k: ItemKind, x: number, z: number, y: number, vy = 0) {
+  s.items.push({ id: s.nid++, k, x, y, z, vx: 0, vy, vz: 0, st: 'ground', holder: -1, team: -1, hp: ITEM[k].hp, mask: 0, t: 0 });
+}
+
+const KINDS: ItemKind[] = ['crate', 'gas', 'shovel', 'sausage', 'coffee', 'salmiakki'];
+
+function pickKind(s: World, by: 'drop' | 'inside'): ItemKind {
+  let total = 0;
+  for (const k of KINDS) total += ITEM[k][by];
+  let roll = rand(s) * total;
+  for (const k of KINDS) if ((roll -= ITEM[k][by]) < 0) return k;
+  return 'crate';
 }
 
 // ---------------------------------------------------------------- main step
@@ -131,10 +152,11 @@ function stepPhase(s: World, inputs: readonly number[], out: Out) {
   }
   if (s.phase === 'fight') {
     if (--s.dropT <= 0) {
-      s.dropT = 540;
-      let crates = 0;
-      for (const i of s.items) if (i.k === 'crate') crates++;
-      if (crates < 3) dropCrate(s, 150 + rand(s) * (WORLD_W - 300), 15 + rand(s) * (WORLD_Z - 30), 420);
+      s.dropT = 450;
+      const k = pickKind(s, 'drop');
+      let gear = 0;
+      for (const i of s.items) if (ITEM[i.k].use !== 'food') gear++;
+      if (gear < 4 || ITEM[k].use === 'food') addItem(s, k, 150 + rand(s) * (WORLD_W - 300), 15 + rand(s) * (WORLD_Z - 30), 420);
     }
     let first = -1;
     let teamsLeft = 0;
@@ -244,11 +266,21 @@ function setMove(f: Fighter, name: string) {
   f.hitIdx = -1;
   f.hitMask = 0;
   f.buf = 0;
-  f.inv = Math.max(f.inv, ROSTER[f.kind].moves[name].inv ?? 0);
+  f.inv = Math.max(f.inv, moveOf(f).inv ?? 0);
 }
 
-function tryCommand(f: Fighter, out: Out): boolean {
-  if (f.cmd === 0 || f.held) return false;
+const heldItem = (s: World, f: Fighter): Item | undefined => (f.held ? s.items.find((i) => i.id === f.held) : undefined);
+/** Both hands full: no jumping, blocking, running or specials. A weapon leaves all of those free. */
+const loaded = (s: World, f: Fighter): boolean => { const it = heldItem(s, f); return !!it && ITEM[it.k].use === 'heavy'; };
+
+function dropHeld(s: World, f: Fighter, dir: number) {
+  const it = heldItem(s, f);
+  if (it) { it.st = 'ground'; it.holder = -1; it.y = f.y + 60; it.vy = 1; it.vx = dir; }
+  f.held = 0;
+}
+
+function tryCommand(s: World, f: Fighter, out: Out): boolean {
+  if (f.cmd === 0 || loaded(s, f)) return false;
   const name = f.cmd === 1 ? 's1' : 's2';
   const mv = ROSTER[f.kind].moves[name];
   if (f.y > 0 && !mv.air) return false;
@@ -274,12 +306,13 @@ function jump(f: Fighter, vx: number, vz: number, out: Out) {
   emit(out, 'jump', f, f.slot);
 }
 
-/** The fast second jump: long, low and quick, straight out of a landing. Can be chained. */
+/** The fast second jump: long, low and quick, straight out of a landing. One per jump. */
 function leap(f: Fighter, dir: number, dz: number, out: Out) {
   const def = ROSTER[f.kind];
   f.jbuf = 0;
   f.face = dir;
   set(f, 'leap');
+  f.leapt = 1;
   f.vx = dir * def.run * 1.5;
   f.vz = dz * def.walk * 0.8;
   f.vy = def.jump * 0.68;
@@ -292,6 +325,9 @@ function act(s: World, f: Fighter, out: Out) {
   const dz = (f.inp & D ? 1 : 0) - (f.inp & U ? 1 : 0);
   f.t++;
   if (f.inv > 0) f.inv--;
+  if (f.parry > 0) f.parry--;
+  if (f.parryCd > 0) f.parryCd--;
+  if (f.pow > 0) f.pow--;
   if (f.hitsT > 0 && --f.hitsT === 0) f.hits = 0;
   if (f.hp > 0) {
     f.mp = Math.min(MP_MAX, f.mp + 2);
@@ -302,31 +338,44 @@ function act(s: World, f: Fighter, out: Out) {
   switch (f.st) {
     case 'idle':
     case 'walk': {
-      if (tryCommand(f, out)) return;
+      f.leapt = 0;
+      if (tryCommand(s, f, out)) return;
+      const heavy = loaded(s, f);
       if (f.buf > 0) {
         f.buf = 0;
-        if (f.held) { set(f, 'throw'); return; }
+        if (heavy) { set(f, 'throw'); return; }
         const it = nearbyItem(s, f);
         if (it) {
-          if (it.k === 'sausage') {
-            f.hp = Math.min(def.hp, f.hp + 30);
+          if (ITEM[it.k].use === 'food') {
+            if (it.k === 'sausage') f.hp = Math.min(def.hp, f.hp + 30);
+            else if (it.k === 'coffee') f.mp = Math.min(MP_MAX, f.mp + 500);
+            else f.pow = POWER_TIME;
             it.hp = 0;
-            emit(out, 'eat', f, f.slot);
+            emit(out, it.k, f, f.slot);
           }
-          else { it.st = 'held'; it.holder = f.slot; f.held = it.id; }
+          else { it.st = 'held'; it.holder = f.slot; f.held = it.id; emit(out, 'grab', f, f.slot); }
           f.vx = f.vz = 0;
           set(f, 'lift');
           return;
         }
         if (dx !== 0) f.face = dx;
-        setMove(f, 'a1');
+        setMove(f, f.held ? 'swing' : 'a1');
         emit(out, 'swing', f, f.slot);
         return;
       }
-      if (f.jbuf > 0 && !f.held) { jump(f, dx * def.walk * 1.15, dz * def.walk * 0.6, out); return; }
-      if (f.inp & B && !f.held) { f.vx = f.vz = 0; set(f, 'block'); return; }
-      if (f.runDir !== 0 && !f.held) { f.face = f.runDir; set(f, 'run'); f.vx = f.face * def.run; return; }
-      const sp = def.walk * (f.held ? 0.75 : 1);
+      if (f.jbuf > 0 && !heavy) { jump(f, dx * def.walk * 1.15, dz * def.walk * 0.6, out); return; }
+      if (f.inp & B && !heavy) {
+        f.vx = f.vz = 0;
+        set(f, 'block');
+        // Only a fresh press can parry. Bots manage it now and then, depending on their skill.
+        if (f.bbuf > 0) {
+          if (f.parryCd === 0 && (!f.bot || rand(s) < BOT_PARRY[clamp(s.cfg.level, 0, 2)])) f.parry = PARRY;
+          f.parryCd = PARRY_WAIT;
+        }
+        return;
+      }
+      if (f.runDir !== 0 && !heavy) { f.face = f.runDir; set(f, 'run'); f.vx = f.face * def.run; return; }
+      const sp = def.walk * (heavy ? 0.75 : 1);
       f.vx = dx * sp;
       f.vz = dz * sp * 0.72;
       if (dx !== 0) f.face = dx;
@@ -335,9 +384,10 @@ function act(s: World, f: Fighter, out: Out) {
       return;
     }
     case 'run': {
-      if (tryCommand(f, out)) return;
+      if (tryCommand(s, f, out)) return;
       f.vx = f.face * def.run;
       f.vz = dz * def.walk * 0.62;
+      if (f.buf > 0 && f.held) { f.buf = 0; set(f, 'throw'); return; }
       if (f.buf > 0) { setMove(f, 'runatk'); emit(out, 'swing', f, f.slot); return; }
       if (f.jbuf > 0) { jump(f, f.face * def.run * 0.95, f.vz, out); return; }
       if (f.bbuf > 0) { f.bbuf = 0; f.seq = 0; set(f, 'roll'); f.inv = 20; emit(out, 'jump', f, f.slot); return; }
@@ -351,21 +401,28 @@ function act(s: World, f: Fighter, out: Out) {
       if (f.t >= 26) set(f, 'idle');
       return;
     case 'jump':
-      if (tryCommand(f, out)) return;
+      if (tryCommand(s, f, out)) return;
       f.vx = clamp(f.vx + dx * 0.12, -def.run, def.run);
       if (f.buf > 0) {
         if (dx !== 0) f.face = dx;
+        if (f.held) { f.buf = 0; set(f, 'throw'); return; }
         setMove(f, 'airatk');
         emit(out, 'swing', f, f.slot);
       }
       return;
     case 'leap':
-      if (tryCommand(f, out)) return;
+      if (tryCommand(s, f, out)) return;
+      if (f.buf > 0 && f.held) { f.buf = 0; set(f, 'throw'); return; }
       if (f.buf > 0) { setMove(f, 'leapatk'); emit(out, 'swing', f, f.slot); }
       return;
     case 'land':
       f.vx *= 0.7;
       f.vz *= 0.7;
+      if (f.leapt) {
+        // A leap ends in a heavier landing, and the next one needs a normal jump first.
+        if (f.t >= 11) set(f, 'idle');
+        return;
+      }
       if (f.jbuf > 0 && f.t >= 3) {
         const dir = dx !== 0 ? dx : f.vx > 0.4 ? 1 : f.vx < -0.4 ? -1 : 0;
         if (dir !== 0) leap(f, dir, dz, out);
@@ -377,7 +434,7 @@ function act(s: World, f: Fighter, out: Out) {
     case 'block':
       f.vx *= 0.8;
       f.vz = 0;
-      if (tryCommand(f, out)) return;
+      if (tryCommand(s, f, out)) return;
       if (dx !== 0) f.face = dx;
       if (!(f.inp & B) && f.t > 5) set(f, 'idle');
       return;
@@ -409,25 +466,23 @@ function act(s: World, f: Fighter, out: Out) {
       if (f.t >= 14) set(f, 'idle');
       return;
     case 'throw': {
-      f.vx *= 0.8;
-      f.vz = 0;
+      if (f.y === 0) { f.vx *= 0.8; f.vz = 0; }
       if (f.t === 8) {
-        const it = s.items.find((i) => i.id === f.held);
+        const it = heldItem(s, f);
         f.held = 0;
         if (it) {
           it.st = 'thrown';
-          it.holder = -1;
           it.team = f.team;
           it.mask = 0;
           it.x = f.x + f.face * 26;
-          it.y = 62;
-          it.vx = f.face * 9;
-          it.vy = 2.6;
+          it.y = f.y + 58;
+          it.vx = f.face * ITEM[it.k].vx;
+          it.vy = ITEM[it.k].vy;
           it.vz = dz * 1.3;
           emit(out, 'throw', f, f.slot);
         }
       }
-      if (f.t >= 22) set(f, 'idle');
+      if (f.t >= 22) set(f, f.y > 0 ? 'jump' : 'idle');
       return;
     }
     case 'fall':
@@ -441,8 +496,7 @@ function act(s: World, f: Fighter, out: Out) {
 }
 
 function attack(s: World, f: Fighter, dx: number, dz: number, out: Out) {
-  const def = ROSTER[f.kind];
-  const mv = def.moves[f.move];
+  const mv = moveOf(f);
   if (mv.glide) {
     f.vx = f.t < 48 ? f.face * mv.glide : f.vx * 0.8;
     f.vz = dz * 1.5;
@@ -485,9 +539,14 @@ function move(s: World, f: Fighter, out: Out) {
     }
   }
   if (f.held) {
-    const it = s.items.find((i) => i.id === f.held);
-    if (it) { it.x = f.x + f.face * 4; it.y = 88; it.z = f.z; }
-    else f.held = 0;
+    const it = heldItem(s, f);
+    if (!it) f.held = 0;
+    else {
+      const heavy = ITEM[it.k].use === 'heavy';
+      it.x = f.x + f.face * (heavy ? 4 : 22);
+      it.y = f.y + (heavy ? 88 : 40);
+      it.z = f.z;
+    }
   }
 }
 
@@ -495,7 +554,7 @@ function land(f: Fighter, impact: number, out: Out) {
   if (f.jbuf > 0) f.jbuf = 8;
   if (f.st === 'jump' || f.st === 'leap') { set(f, 'land'); emit(out, 'land', f, f.slot); return; }
   if (f.st === 'attack') {
-    const next = ROSTER[f.kind].moves[f.move].land;
+    const next = moveOf(f).land;
     if (next) setMove(f, next);
     else { set(f, 'land'); emit(out, 'land', f, f.slot); }
     return;
@@ -536,7 +595,8 @@ function nearbyItem(s: World, f: Fighter): Item | undefined {
   for (const e of s.fighters) {
     if (e.team !== f.team && e.hp > 0 && Math.abs(e.x - f.x) < 62 && Math.abs(e.z - f.z) < 18) return undefined;
   }
-  return s.items.find((i) => i.st === 'ground' && i.hp > 0 && i.y < 4 && Math.abs(i.x - f.x) < 42 && Math.abs(i.z - f.z) < 18);
+  // With a weapon in hand, Attack still picks up food.
+  return s.items.find((i) => i.st === 'ground' && i.hp > 0 && i.y < 4 && (!f.held || ITEM[i.k].use === 'food') && Math.abs(i.x - f.x) < 42 && Math.abs(i.z - f.z) < 18);
 }
 
 // ---------------------------------------------------------------- projectiles and items
@@ -608,6 +668,19 @@ function stepProjs(s: World, out: Out) {
   s.projs = s.projs.filter((p) => p.life > 0);
 }
 
+/** Sends a projectile back the way it came, now belonging to whoever returned it. */
+function sendBack(p: Proj, f: Fighter, out: Out) {
+  p.team = f.team;
+  p.owner = f.slot;
+  p.vx = f.face * Math.min(13, Math.abs(p.vx) * 1.15);
+  p.vz = 0;
+  if (p.k === 'stone') p.vy = 3.4;
+  p.life = PROJ[p.k].life;
+  p.mask = 0;
+  p.n = 0;
+  emit(out, 'return', p, f.slot, p.id);
+}
+
 function stepItems(s: World, out: Out) {
   for (const it of s.items) {
     it.t++;
@@ -622,61 +695,107 @@ function stepItems(s: World, out: Out) {
         it.y = 0;
         it.vy = it.vy < -4 ? it.vy * -0.3 : 0;
         emit(out, 'clunk', it, it.id);
-        if (it.st === 'thrown') { it.st = 'ground'; it.hp--; it.team = -1; }
+        if (it.st === 'thrown') {
+          it.st = 'ground';
+          it.team = -1;
+          it.hp = it.k === 'gas' ? 0 : it.hp - 1;
+        }
       }
     } else {
       it.vx *= 0.85;
       it.vz *= 0.85;
     }
-    if (it.k === 'sausage' && it.t > 900) it.hp = 0;
+    if (ITEM[it.k].use === 'food' && it.t > 900) it.hp = 0;
   }
   sweepItems(s, out);
 }
 
 function sweepItems(s: World, out: Out) {
   if (!s.items.some((i) => i.hp <= 0)) return;
-  const broken = s.items.filter((i) => i.hp <= 0 && i.k === 'crate');
+  const broken = s.items.filter((i) => i.hp <= 0);
   s.items = s.items.filter((i) => i.hp > 0);
   for (const c of broken) {
-    emit(out, 'break', c, c.id);
-    if (rand(s) < 0.5) {
-      s.items.push({ id: s.nid++, k: 'sausage', x: c.x, y: 12, z: c.z, vx: 0, vy: 3, vz: 0, st: 'ground', holder: -1, team: -1, hp: 1, mask: 0, t: 0 });
+    if (c.k === 'crate') {
+      emit(out, 'break', c, c.id);
+      if (rand(s) < 0.65) addItem(s, pickKind(s, 'inside'), c.x, c.z, 12, 3);
+    } else if (c.k === 'shovel') emit(out, 'break', c, c.id);
+    else if (c.k === 'gas') {
+      // Belongs to no team: it hurts whoever is close, the thrower included.
+      s.projs.push({
+        id: s.nid++, k: 'blast', owner: c.holder, team: -1, x: c.x, y: 0, z: c.z, vx: 0, vy: 0, vz: 0,
+        face: 1, t: 0, life: PROJ.blast.life, mask: 0, n: 0,
+      });
+      emit(out, 'spawn_blast', c, c.id);
     }
   }
 }
 
 // ---------------------------------------------------------------- hits
 
-const tall = (f: Fighter) => (f.st === 'fall' ? 42 : 92);
+/** The part of a fighter that can be hit. The "show hit areas" option draws exactly this. */
+export function bodyBox(f: Fighter): { x0: number; x1: number; y0: number; y1: number } {
+  // Slides and belly flops: low and long instead of upright.
+  const low = f.st === 'attack' ? moveOf(f).body : undefined;
+  if (low) {
+    const [back, front, y0, y1] = low;
+    return { x0: f.x + (f.face > 0 ? back : -front), x1: f.x + (f.face > 0 ? front : -back), y0: f.y + y0, y1: f.y + y1 };
+  }
+  const lying = f.st === 'fall';
+  const hw = lying ? 30 : ROSTER[f.kind].girth;
+  return { x0: f.x - hw, x1: f.x + hw, y0: f.y + (lying ? 6 : 0), y1: f.y + (lying ? 54 : f.st === 'land' ? 80 : 94) };
+}
 
-function applyHit(s: World, v: Fighter, h: HitInfo, dir: number, by: number, out: Out): 'hit' | 'block' | 'none' {
+/** The area an attack covers right now, or null while it cannot hit. */
+export function attackBox(f: Fighter): { x0: number; x1: number; y0: number; y1: number; z: number } | null {
+  const h = activeHit(f)?.def;
+  if (!h) return null;
+  const x0 = f.face > 0 ? f.x + h.x : f.x - h.x - h.w;
+  return { x0, x1: x0 + h.w, y0: f.y + h.y, y1: f.y + h.y + h.h, z: h.z };
+}
+
+type Result = 'hit' | 'block' | 'parry' | 'none';
+
+function applyHit(s: World, v: Fighter, h: HitInfo, dir: number, by: number, at: { x: number; y: number }, out: Out): Result {
   if (v.hp <= 0 || v.inv > 0 || v.st === 'down' || v.st === 'getup' || v.st === 'dead') return 'none';
   if (v.st === 'fall' && v.hits >= 7) return 'none';
 
+  // Hit events carry the point of contact, so the spark shows where it landed.
+  const spot = { x: at.x, y: at.y, z: v.z };
+  const dmg = by >= 0 && s.fighters[by].pow > 0 ? Math.floor(h.dmg * 1.5) : h.dmg;
+
   if (v.st === 'block' && v.face === -dir && !h.unblockable) {
-    v.guard -= h.dmg;
+    if (v.parry > 0) {
+      v.parry = Math.max(v.parry, 8);
+      v.parryCd = 0;
+      v.seq = 0; // so that stepping in and attacking is a punch, not the end of a special's key sequence
+      v.guard = Math.min(GUARD_MAX, v.guard + 14);
+      v.mp = Math.min(MP_MAX, v.mp + 150);
+      v.vx = 0;
+      v.t = 6;
+      v.stop = 6;
+      emit(out, 'parry', spot, by, v.slot);
+      return 'parry';
+    }
+    v.guard -= dmg;
+    v.mp = Math.min(MP_MAX, v.mp + dmg * 6);
     v.vx = dir * 2.4;
-    v.stop = 4;
+    v.stop = 3;
     if (v.guard <= 0) {
       v.guard = GUARD_MAX;
       set(v, 'hurt');
       v.stun = 52;
-      emit(out, 'guardbreak', v, by, v.slot);
-    } else emit(out, 'block', v, by, v.slot);
+      emit(out, 'guardbreak', spot, by, v.slot);
+    } else emit(out, 'block', spot, by, v.slot);
     return 'block';
   }
 
   const wasFrozen = v.st === 'frozen';
-  v.hp = Math.max(0, v.hp - h.dmg - (wasFrozen ? 4 : 0));
+  v.hp = Math.max(0, v.hp - dmg - (wasFrozen ? 4 : 0));
   v.hits++;
   v.hitsT = 70;
   v.face = -dir;
-  if (v.held) {
-    const it = s.items.find((i) => i.id === v.held);
-    if (it) { it.st = 'ground'; it.holder = -1; it.y = 60; it.vy = 1; it.vx = dir; }
-    v.held = 0;
-  }
-  if (by >= 0 && s.fighters[by]) s.fighters[by].mp = Math.min(MP_MAX, s.fighters[by].mp + 35);
+  if (v.held) dropHeld(s, v, dir);
+  if (by >= 0 && by !== v.slot) s.fighters[by].mp = Math.min(MP_MAX, s.fighters[by].mp + 35);
 
   const heavy = h.kind === 'launch' || wasFrozen || v.hp <= 0;
   if (h.fx === 'freeze' && v.hp > 0 && !wasFrozen) {
@@ -696,13 +815,13 @@ function applyHit(s: World, v: Fighter, h: HitInfo, dir: number, by: number, out
     v.y = Math.max(v.y, 0.01);
     v.stop = 7;
     if (h.fx === 'burn') v.burn = 84;
-    emit(out, wasFrozen ? 'shatter' : h.fx === 'burn' ? 'burn' : 'heavy', v, by, v.slot);
+    emit(out, wasFrozen ? 'shatter' : h.fx === 'burn' ? 'burn' : 'heavy', spot, by, v.slot);
   } else {
     set(v, 'hurt');
     v.stun = h.stun ?? 24;
     v.vx = dir * h.kx;
     v.stop = 5;
-    emit(out, 'hit', v, by, v.slot);
+    emit(out, 'hit', spot, by, v.slot);
   }
   if (v.hp <= 0) emit(out, 'dead', v, by, v.slot);
   return 'hit';
@@ -710,12 +829,23 @@ function applyHit(s: World, v: Fighter, h: HitInfo, dir: number, by: number, out
 
 export function activeHit(f: Fighter): { def: HitDef; idx: number } | null {
   if (f.st !== 'attack') return null;
-  const hits = ROSTER[f.kind].moves[f.move].hits;
+  const hits = moveOf(f).hits;
   if (!hits) return null;
   for (let i = 0; i < hits.length; i++) {
     if (f.t >= hits[i].from && f.t <= hits[i].to) return { def: hits[i], idx: i };
   }
   return null;
+}
+
+/** Someone parried this fighter's blow: they stand there open for a counter. */
+function staggerBack(s: World, f: Fighter) {
+  if (f.held) dropHeld(s, f, -f.face);
+  set(f, 'hurt');
+  f.hits = 0;
+  f.stun = 44;
+  f.vx = -f.face * 1.4;
+  f.vz = 0;
+  f.stop = 6;
 }
 
 function resolveAttacks(s: World, out: Out) {
@@ -725,43 +855,43 @@ function resolveAttacks(s: World, out: Out) {
     if (!hit) continue;
     if (hit.idx !== f.hitIdx) { f.hitIdx = hit.idx; f.hitMask = 0; }
     const h = hit.def;
-    const x0 = f.face > 0 ? f.x + h.x : f.x - h.x - h.w;
-    const x1 = x0 + h.w;
-    const y0 = f.y + h.y;
-    const y1 = y0 + h.h;
+    const { x0, x1, y0, y1 } = attackBox(f)!;
 
     for (const v of s.fighters) {
       const bit = 1 << v.slot;
       if (v.team === f.team || f.hitMask & bit) continue;
-      if (v.x + 17 < x0 || v.x - 17 > x1 || Math.abs(v.z - f.z) > h.z) continue;
-      if (v.y > y1 || v.y + tall(v) < y0) continue;
+      const body = bodyBox(v);
+      if (body.x1 < x0 || body.x0 > x1 || Math.abs(v.z - f.z) > h.z || body.y0 > y1 || body.y1 < y0) continue;
       // Boxes that reach behind the attacker push outward, the rest push forward.
       const dir = h.x < -20 ? (v.x >= f.x ? 1 : -1) : f.face;
-      const res = applyHit(s, v, h, dir, f.slot, out);
+      const at = {
+        x: dir > 0 ? Math.min(x1, v.x) : Math.max(x0, v.x),
+        y: (Math.max(y0, body.y0) + Math.min(y1, body.y1)) / 2,
+      };
+      const res = applyHit(s, v, h, dir, f.slot, at, out);
       if (res === 'none') continue;
+      if (res === 'parry') { staggerBack(s, f); break; }
       f.hitMask |= bit;
-      f.stop = Math.max(f.stop, h.kind === 'launch' ? 6 : 4);
+      // A blocked finisher leaves the attacker stuck for a moment, long enough to hit back.
+      f.stop = Math.max(f.stop, res === 'block' ? (h.kind === 'launch' ? 11 : 6) : h.kind === 'launch' ? 6 : 4);
+      if (f.move === 'swing') { const it = heldItem(s, f); if (it) it.hp--; }
     }
+    if (f.st !== 'attack') continue;
 
     for (const p of s.projs) {
       if (p.k !== 'ball' || p.team === f.team) continue;
       if (p.x + 18 < x0 || p.x - 18 > x1 || Math.abs(p.z - f.z) > h.z + 10) continue;
-      p.team = f.team;
-      p.owner = f.slot;
-      p.vx = f.face * Math.min(13, Math.abs(p.vx) * 1.15);
-      p.vz = 0;
-      p.life = PROJ.ball.life;
-      p.mask = 0;
-      p.n = 0;
-      emit(out, 'return', p, f.slot, p.id);
+      sendBack(p, f, out);
     }
 
     for (const it of s.items) {
       const bit = 1 << (8 + (it.id % 20));
-      if (it.k !== 'crate' || it.st === 'held' || f.hitMask & bit) continue;
-      if (it.x + 20 < x0 || it.x - 20 > x1 || Math.abs(it.z - f.z) > h.z || it.y > y1 || it.y + 38 < y0) continue;
+      const d = ITEM[it.k];
+      if (d.use !== 'heavy' || it.st === 'held' || f.hitMask & bit) continue;
+      if (it.x + d.w < x0 || it.x - d.w > x1 || Math.abs(it.z - f.z) > h.z || it.y > y1 || it.y + d.h < y0 - 24) continue; // chest-high punches still reach a crate
       f.hitMask |= bit;
       it.hp--;
+      it.holder = f.slot;
       it.vx = f.face * 3.4;
       it.vy = 2;
       emit(out, 'clunk', it, it.id, f.slot);
@@ -773,15 +903,19 @@ function resolveProjs(s: World, out: Out) {
   for (const p of s.projs) {
     const def = PROJ[p.k];
     if (p.t < def.arm || p.life <= 0) continue;
-    const half = projHalfWidth(p.k, p.t);
+    const half = projHalfWidth(p.k, p.t), deep = projDepth(p.k, p.t);
+    if (def.fx === 'burn') ignite(s, p, half, deep);
     for (const v of s.fighters) {
       const bit = 1 << v.slot;
       if (v.team === p.team || p.mask & bit) continue;
-      if (Math.abs(v.x - p.x) > half + 15 || Math.abs(v.z - p.z) > def.z) continue;
-      if (def.low ? v.y > 6 : v.y > p.y + def.h || v.y + tall(v) < p.y) continue;
+      const body = bodyBox(v);
+      if (body.x1 < p.x - half || body.x0 > p.x + half || Math.abs(v.z - p.z) > deep) continue;
+      if (def.low ? v.y > 6 : body.y0 > p.y + def.h || body.y1 < p.y) continue;
       const dir = def.radial ? (v.x >= p.x ? 1 : -1) : p.vx >= 0 ? 1 : -1;
-      const res = applyHit(s, v, def, dir, p.owner, out);
+      const at = { x: def.radial ? v.x - dir * 12 : clamp(p.x + dir * 6, body.x0, body.x1), y: def.low ? 18 : def.radial ? v.y + 50 : p.y + def.h / 2 };
+      const res = applyHit(s, v, def, dir, p.owner, at, out);
       if (res === 'none') continue;
+      if (res === 'parry' && !def.radial) { sendBack(p, v, out); break; }
       p.mask |= bit;
       if (def.once || (res === 'block' && !def.radial)) {
         p.life = 0;
@@ -793,20 +927,42 @@ function resolveProjs(s: World, out: Out) {
   s.projs = s.projs.filter((p) => p.life > 0);
 }
 
-const CRATE_HIT: HitInfo = { dmg: 12, kind: 'launch', kx: 5, ky: 4.6 };
+/** Fire sets off gas bottles, and an explosion also smashes crates. */
+function ignite(s: World, p: Proj, half: number, deep: number) {
+  for (const it of s.items) {
+    if (it.hp <= 0 || it.st === 'held' || (it.k !== 'gas' && (it.k !== 'crate' || p.k !== 'blast'))) continue;
+    if (Math.abs(it.x - p.x) > half + ITEM[it.k].w || Math.abs(it.z - p.z) > deep + 4 || it.y > p.y + PROJ[p.k].h || it.y + ITEM[it.k].h < p.y) continue;
+    it.hp = 0;
+    it.holder = p.owner;
+  }
+}
 
 function resolveThrown(s: World, out: Out) {
   for (const it of s.items) {
-    if (it.st !== 'thrown') continue;
+    if (it.st !== 'thrown' || it.hp <= 0) continue;
+    const d = ITEM[it.k];
     for (const v of s.fighters) {
       const bit = 1 << v.slot;
       if (v.team === it.team || it.mask & bit) continue;
-      if (Math.abs(v.x - it.x) > 36 || Math.abs(v.z - it.z) > 17 || v.y > it.y + 38 || v.y + tall(v) < it.y) continue;
-      if (applyHit(s, v, CRATE_HIT, it.vx >= 0 ? 1 : -1, -1, out) === 'none') continue;
+      const body = bodyBox(v);
+      if (body.x1 < it.x - d.w || body.x0 > it.x + d.w || Math.abs(v.z - it.z) > 17 || body.y0 > it.y + d.h || body.y1 < it.y) continue;
+      const dir = it.vx >= 0 ? 1 : -1;
+      const res = applyHit(s, v, d, dir, it.holder, { x: v.x - dir * 14, y: clamp(it.y + d.h / 2, body.y0, body.y1) }, out);
+      if (res === 'none') continue;
+      if (res === 'parry') {
+        // Batted straight back at the thrower.
+        it.team = v.team;
+        it.holder = v.slot;
+        it.vx = v.face * d.vx;
+        it.vy = 3;
+        it.mask = 0;
+        break;
+      }
       it.mask |= bit;
-      it.hp -= 2;
+      it.hp = it.k === 'gas' ? 0 : it.hp - 2;
       it.vx *= -0.3;
       it.vy = 3;
+      if (it.hp <= 0) break;
     }
   }
   sweepItems(s, out);
@@ -817,6 +973,8 @@ function resolveThrown(s: World, out: Out) {
 const REACT = [24, 13, 7];
 const AGGRO = [0.4, 0.68, 0.88];
 const GUARD = [0.08, 0.3, 0.55];
+/** chance that a bot's block is timed well enough to parry */
+const BOT_PARRY = [0, 0.12, 0.28];
 
 function nearestEnemy(s: World, f: Fighter): Fighter | undefined {
   let best: Fighter | undefined;
@@ -840,6 +998,7 @@ function think(s: World, f: Fighter): number {
   f.aiT = REACT[lvl] + Math.floor(rand(s) * 8);
   const e = nearestEnemy(s, f);
   if (!e) { f.aiIn = 0; return 0; }
+  const item = heldItem(s, f);
 
   const dx = e.x - f.x;
   const dz = e.z - f.z;
@@ -851,13 +1010,19 @@ function think(s: World, f: Fighter): number {
   const roll = rand(s);
   let hold = 0;
   let press = 0;
+  let goal: Item | undefined;
 
   if (f.st === 'frozen') press = A;
   else if (f.st === 'attack') {
     if (ax < 90 && az < 20 && roll < AGGRO[lvl]) { press = A; f.aiT = 5; }
-  } else if (f.held) {
+  } else if (item && ITEM[item.k].use === 'heavy') {
+    // Keep some distance before throwing something that explodes.
+    const near = item.k === 'gas' ? 130 : 70;
     hold = depth | (dx >= 0 === f.face > 0 ? 0 : toward);
-    if (az < 13 && ax > 70) press = A;
+    const cornered = f.x < 70 || f.x > WORLD_W - 70;
+    if (ax < near && !cornered) hold = away;
+    else if (az < 13 && ax < 330) press = A;
+    else if (ax >= 330) hold |= toward;
   } else if (threatened(s, f) && roll < GUARD[lvl]) {
     hold = B | (dx >= 0 === f.face > 0 ? 0 : toward);
     f.aiT = 16;
@@ -870,7 +1035,11 @@ function think(s: World, f: Fighter): number {
     } else if (wantsSpecial && az < 24 && ax >= n2 && ax <= x2 && f.mp >= (def.moves.s2.cost ?? 0)) {
       f.face = dx >= 0 ? 1 : -1;
       command(f, 2);
-    } else if (ax < 64 && az < 14) {
+    } else if (ax > 130 && (goal = tempting(s, f))) {
+      const gx = goal.x - f.x, gz = goal.z - f.z;
+      hold = (Math.abs(gx) > 20 ? (gx > 0 ? R : L) : 0) | (Math.abs(gz) > 9 ? (gz > 0 ? D : U) : 0);
+      if (hold === 0) press = A;
+    } else if (item ? ax < 96 && az < 16 : ax < 64 && az < 14) {
       if (roll < AGGRO[lvl]) { hold = toward; press = A; f.aiT = 5; }
       else if (roll < AGGRO[lvl] + 0.12) hold = away | depth;
     } else if (f.st === 'run' && ax < 130 && az < 14 && roll < AGGRO[lvl]) {
@@ -890,6 +1059,17 @@ function think(s: World, f: Fighter): number {
   }
   f.aiIn = hold;
   return hold | press;
+}
+
+/** Something nearby that a bot would like to have right now. */
+function tempting(s: World, f: Fighter): Item | undefined {
+  if (f.st !== 'idle' && f.st !== 'walk') return undefined;
+  return s.items.find((i) => {
+    if (i.st !== 'ground' || i.y > 4 || Math.abs(i.x - f.x) > 190) return false;
+    if (i.k === 'sausage') return f.hp < ROSTER[f.kind].hp - 25;
+    if (i.k === 'coffee') return f.mp < 450;
+    return i.k === 'salmiakki' ? f.pow === 0 : !f.held;
+  });
 }
 
 function threatened(s: World, f: Fighter): boolean {

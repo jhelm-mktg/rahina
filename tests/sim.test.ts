@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ROSTER } from '../src/sim/data';
+import { ITEM, ROSTER } from '../src/sim/data';
 import { cloneWorld, createWorld, hashWorld, step } from '../src/sim/engine';
-import { A, B, J, R, WORLD_W, WORLD_Z, type MatchConfig, type SimEvent, type World } from '../src/sim/types';
+import { A, B, J, L, R, WORLD_W, WORLD_Z, type ItemKind, type MatchConfig, type SimEvent, type World } from '../src/sim/types';
 
 const cfg = (o: Partial<MatchConfig> = {}): MatchConfig => ({ mode: 'versus', players: [0, 1], bots: 0, level: 1, seed: 7, ...o });
 
@@ -108,28 +108,28 @@ describe('combat', () => {
     expect(ev.some((e) => e.k === 's1')).toBe(true);
   });
 
-  it('turns a second jump on landing into a fast leap that can be chained', () => {
-    const run = (second: boolean) => {
-      const w = facing(3, 0, 700);
+  it.each(ROSTER.map((r, i) => [r.name, i]))('%s gets one fast leap per jump, and running stays the quickest way across', (_n, kind) => {
+    const f0 = (jumping: boolean) => {
+      const w = facing(kind as number, 0, 700);
       const f = w.fighters[0];
-      f.x = 200;
-      let leaps = 0, top = 0, prevJump = false;
-      for (let i = 0; i < 130; i++) {
-        // Press again shortly before touching down, like a person would.
-        const again: boolean = second && !prevJump && f.y > 0 && f.y < 22 && f.vy < 0;
+      f.x = 100;
+      w.fighters[1].z = 0;
+      f.z = 140;
+      const order: string[] = [];
+      let top = 0;
+      for (let i = 0; i < 200; i++) {
         const ev: SimEvent[] = [];
-        step(w, [R | (i === 0 || again ? J : 0), 0], ev);
-        prevJump = i === 0 || again;
-        leaps += ev.filter((e) => e.k === 'leap').length;
+        // Jumping: hammer Jump the whole way. Otherwise: double tap and run.
+        step(w, [R * (jumping || i !== 1 ? 1 : 0) | (jumping && i % 5 === 0 ? J : 0), 0], ev);
+        for (const e of ev) if (e.k === 'jump' || e.k === 'leap') order.push(e.k);
         top = Math.max(top, Math.abs(f.vx));
       }
-      return { leaps, top, x: f.x };
+      return { order, top, x: f.x };
     };
-    const single = run(false), chained = run(true);
-    expect(single.leaps).toBe(0);
-    expect(chained.leaps).toBeGreaterThanOrEqual(2);
-    expect(chained.top).toBeGreaterThan(ROSTER[3].run);
-    expect(chained.x).toBeGreaterThan(single.x + 200);
+    const hop = f0(true), run = f0(false);
+    expect(hop.order.slice(0, 4)).toEqual(['jump', 'leap', 'jump', 'leap']);
+    expect(hop.top).toBeGreaterThan(ROSTER[kind as number].run);
+    expect(run.x).toBeGreaterThan(hop.x);
   });
 
   it.each(ROSTER.map((r, i) => [r.name, i]))('%s knocks an enemy down by attacking out of a leap', (_n, kind) => {
@@ -158,6 +158,54 @@ describe('combat', () => {
     expect(w.fighters[1].hp).toBe(hp);
   });
 
+  /** Player 1 attacks once; player 2 presses Block so many frames before it lands. */
+  function blockAt(p1: number, p2: number, early: number, p2more: (f: number) => number = () => 0) {
+    const probe = facing(p1, p2);
+    let lands = -1;
+    for (let i = 0; i < 40 && lands < 0; i++) {
+      const ev: SimEvent[] = [];
+      step(probe, [i === 0 ? A : 0, 0], ev);
+      if (ev.some((e) => e.k === 'hit')) lands = i;
+    }
+    const w = facing(p1, p2);
+    const wait = 30;
+    const ev = play(w, wait + lands + 1, (i) => (i === wait ? A : 0), (i) => (i >= wait + lands - early ? B : p2more(i)));
+    return { w, ev };
+  }
+
+  it.each(ROSTER.map((r, i) => [r.name, i]))('%s can parry a punch and land a full counter', (_n, kind) => {
+    const { w, ev } = blockAt(0, kind as number, 5);
+    const [att, def] = w.fighters;
+    expect(ev.some((e) => e.k === 'parry')).toBe(true);
+    expect(def.hp).toBe(ROSTER[kind as number].hp);
+    const counter = play(w, 90, () => 0, (i) => (i % 6 === 1 ? A : i > 1 ? L : 0));
+    expect(counter.filter((e) => e.k === 'hit').length).toBeGreaterThanOrEqual(2);
+    expect(att.hp).toBeLessThan(ROSTER[0].hp - 8);
+  });
+
+  it('gives a parry only to a fresh, well-timed press', () => {
+    expect(blockAt(0, 1, 9).ev.some((e) => e.k === 'parry')).toBe(true);
+    expect(blockAt(0, 1, 14).ev.some((e) => e.k === 'parry')).toBe(false);
+    // Tapping Block over and over is not good timing.
+    let lucky = 0;
+    for (let beat = 5; beat < 12; beat++) lucky += +blockAt(0, 1, 0, (i) => (i % beat < 3 ? B : 0)).ev.some((e) => e.k === 'parry');
+    expect(lucky).toBe(0);
+  });
+
+  it('sends a parried shot back at the shooter', () => {
+    const w = facing(2, 1, 300);
+    let done = false;
+    for (let t = 15; t < 70 && !done; t++) {
+      const v = cloneWorld(w);
+      const ev = play(v, 160, (i) => (i < 4 ? B | R : i === 4 ? B | R | A : 0), (i) => (i >= t && i < t + 20 ? B : 0));
+      if (!ev.some((e) => e.k === 'parry')) continue;
+      done = true;
+      expect(v.fighters[1].hp).toBe(ROSTER[1].hp);
+      expect(v.fighters[0].hp).toBeLessThan(ROSTER[2].hp);
+    }
+    expect(done).toBe(true);
+  });
+
   it('lets a shot be kicked back at the shooter', () => {
     const w = facing(2, 2, 300);
     const hp = w.fighters[0].hp;
@@ -179,5 +227,81 @@ describe('combat', () => {
     const hp = b.hp;
     play(w, 30, (i) => (i % 6 === 0 ? A : 0));
     expect(b.hp).toBe(hp);
+  });
+});
+
+describe('things on the ground', () => {
+  const put = (w: World, k: ItemKind, x: number) =>
+    void w.items.push({ id: w.nid++, k, x, y: 0, z: 70, vx: 0, vy: 0, vz: 0, st: 'ground', holder: -1, team: -1, hp: ITEM[k].hp, mask: 0, t: 0 });
+
+  it('drops every kind sooner or later', () => {
+    const seen = new Set<string>();
+    for (let seed = 1; seed <= 12; seed++) {
+      const w = createWorld(cfg({ seed: seed * 101, players: [], bots: 4, mode: 'versus' }));
+      for (let i = 0; i < 60 * 60; i++) { step(w, [], []); for (const it of w.items) seen.add(it.k); }
+    }
+    expect([...seen].sort()).toEqual(Object.keys(ITEM).sort());
+  });
+
+  it('food heals, fills energy or adds power', () => {
+    const eat = (k: ItemKind) => {
+      const w = facing(0, 1, 500);
+      w.fighters[0].hp = 40; w.fighters[0].mp = 0;
+      put(w, k, 710);
+      play(w, 5, (i) => (i === 1 ? A : 0));
+      expect(w.items.length).toBe(0);
+      return w.fighters[0];
+    };
+    expect(eat('sausage').hp).toBe(70);
+    expect(eat('coffee').mp).toBeGreaterThanOrEqual(500);
+    expect(eat('salmiakki').pow).toBeGreaterThan(400);
+  });
+
+  it('salmiakki makes hits hurt more', () => {
+    const w = facing(0, 1), strong = facing(0, 1);
+    strong.fighters[0].pow = 300;
+    for (const v of [w, strong]) play(v, 20, (i) => (i === 0 ? A : 0));
+    expect(strong.fighters[1].hp).toBeLessThan(w.fighters[1].hp);
+  });
+
+  it('a gas bottle explodes when thrown and hurts everyone near, the thrower too', () => {
+    const w = facing(0, 1, 200);
+    put(w, 'gas', 710);
+    const ev = play(w, 90, (i) => (i === 1 || i === 30 ? A : 0));
+    expect(ev.some((e) => e.k === 'spawn_blast')).toBe(true);
+    expect(w.fighters[1].hp).toBeLessThan(ROSTER[1].hp - 10);
+    expect(w.fighters[0].hp).toBe(ROSTER[0].hp);
+    const own = facing(0, 1, 600);
+    put(own, 'gas', 755);
+    own.items[0].hp = 1;
+    play(own, 60, (i) => (i % 25 === 1 ? A : 0));
+    expect(own.fighters[0].hp).toBeLessThan(ROSTER[0].hp);
+  });
+
+  it('a shovel swings, leaves the rest of the controls free, can be thrown and wears out', () => {
+    const w = facing(3, 1, 500);
+    put(w, 'shovel', 710);
+    play(w, 25, (i) => (i === 1 ? A : 0));
+    const f = w.fighters[0];
+    expect(f.held).not.toBe(0);
+    play(w, 3, (i) => (i === 0 ? J : 0));
+    expect(f.st).toBe('jump');
+    play(w, 70, () => 0);
+    w.fighters[1].x = f.x + 80;
+    const swing = play(w, 20, (i) => (i === 0 ? A : 0));
+    expect(swing.some((e) => e.k === 'heavy')).toBe(true);
+    w.items[0].hp = 1;
+    play(w, 130, () => 0);
+    w.fighters[1].x = f.x + 80; w.fighters[1].inv = 0;
+    play(w, 30, (i) => (i === 0 ? A : 0));
+    expect(w.items.length).toBe(0);
+    expect(f.held).toBe(0);
+
+    const t = facing(3, 1, 260);
+    put(t, 'shovel', 710);
+    play(t, 25, (i) => (i === 1 ? A : 0));
+    const ev = play(t, 70, (i) => (i === 0 ? J : i === 6 ? A : 0));
+    expect(ev.some((e) => e.k === 'throw')).toBe(true);
+    expect(t.fighters[1].hp).toBeLessThan(ROSTER[1].hp);
   });
 });

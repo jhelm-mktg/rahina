@@ -104,9 +104,12 @@ input.codebox {
   width: 210px; padding: 9px 14px; font-size: 28px; font-weight: 700; letter-spacing: 5px; text-transform: uppercase;
   background: var(--ink); border: 2px solid var(--line); border-radius: 9px; color: var(--amber);
 }
+/* Pause menu: buttons beside the move list */
+.split { display: grid; grid-template-columns: 5fr 8fr; gap: 40px; align-items: start; }
+.split table { margin: 0; font-size: 15px; }
 table { width: 100%; border-collapse: collapse; margin: 12px 0 4px; }
 th { text-align: left; font-weight: 600; color: var(--soft); font-size: 15px; }
-th, td { padding: 6px 10px 6px 0; border-bottom: 2px dotted var(--line); vertical-align: top; }
+th, td { padding: 4px 10px 4px 0; border-bottom: 2px dotted var(--line); vertical-align: top; }
 td:first-child { font-weight: 600; white-space: nowrap; padding-right: 16px; }
 kbd { font: inherit; font-weight: 600; background: var(--ink); border: 1px solid var(--line); border-bottom-width: 3px; border-radius: 6px; padding: 0 7px; white-space: nowrap; }
 
@@ -118,7 +121,7 @@ kbd { font: inherit; font-weight: 600; background: var(--ink); border: 1px solid
 
 @media (max-width: 760px) {
   .cards { grid-template-columns: repeat(2, 1fr); }
-  .about { grid-template-columns: 1fr; }
+  .about, .split { grid-template-columns: 1fr; }
   h1 { font-size: 54px; }
   .board { padding: 20px 18px; }
 }

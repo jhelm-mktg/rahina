@@ -258,8 +258,11 @@ const moveTable = () => `
     <tr><td>Special 1</td><td>Block, then left or right, then Attack. Holding Block and pressing Attack works too.</td></tr>
     <tr><td>Special 2</td><td>Block, then up or down, then Attack. Or hold Block and press Jump.</td></tr>
     <tr><td>Run</td><td>Tap left or right twice. Attack while running for a charge, Block to roll through attacks.</td></tr>
-    <tr><td>Fast leap</td><td>Jump, then press Jump again as you land while holding left or right. Chain it to cross the yard, or Attack in mid-leap.</td></tr>
-    <tr><td>Crates</td><td>Attack next to one to lift it, and again to throw. Broken crates sometimes hold a sausage that heals you.</td></tr>
+    <tr><td>Fast leap</td><td>Press Jump again as you land, holding left or right. Attack in mid-leap knocks people down.</td></tr>
+    <tr><td>Block</td><td>Hold it to stop hits from the front. It fills your energy a little, but the shield wears out.</td></tr>
+    <tr><td>Parry</td><td>Press Block just before a hit lands. The attacker is left wide open, and shots and thrown things fly back.</td></tr>
+    <tr><td>Pick up</td><td>Attack next to a thing. Throw crates and gas bottles, swing shovels. Run + Attack throws a shovel.</td></tr>
+    <tr><td>Food</td><td>Sausage heals, coffee fills your energy, salmiakki makes you hit harder for a while.</td></tr>
     <tr><td>Frozen?</td><td>Mash Attack and Jump to break out sooner.</td></tr>
   </table>`;
 
@@ -274,16 +277,19 @@ const helpView = () => `
 function pauseView() {
   const me = ROSTER[picks[online() ? localSlot() : 0]];
   return `
-  <main class="board">
+  <main class="board wide">
     <h2>${online() ? 'Menu' : 'Paused'}</h2>
     <p class="lede">${online() ? 'The fight keeps going while this is open.' : `${me.name}: ${me.s1} and ${me.s2}.`}</p>
+    <div class="split">
     <nav class="menu">
       <button data-do="resume" autofocus>Keep fighting <i></i><span>Esc</span></button>
-      <button data-do="lobby">Change fighters or rules <i></i><span>ends this match</span></button>
+      <button data-do="lobby">Change fighters or rules <i></i></button>
+      <button data-do="areas">Show hit areas <i></i><span>${renderer.showAreas ? 'on' : 'off'}</span></button>
       <button data-do="mute">Sound <i></i><span>${isMuted() ? 'off' : 'on'}</span></button>
       <button data-do="leave">${online() ? 'Leave the room' : 'Main menu'} <i></i><span></span></button>
     </nav>
-    ${moveTable()}
+    <div>${moveTable()}</div>
+    </div>
   </main>`;
 }
 
@@ -389,6 +395,10 @@ function act(cmd: string) {
     case 'title': notice = ''; return show('title');
     case 'help': return show('help');
     case 'mute': toggleMute(); return render();
+    case 'areas':
+      renderer.showAreas = !renderer.showAreas;
+      localStorage.setItem('rahina-areas', renderer.showAreas ? '1' : '0');
+      return render();
     case 'join': notice = ''; return show('join');
     case 'solo':
     case 'local':

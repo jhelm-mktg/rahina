@@ -36,16 +36,25 @@ through PeerJS' free public matchmaking server, then talk directly to each other
 - each player's IP address is visible to the matchmaking server and to the other player
 - some strict networks block direct connections; a relay (TURN) server would fix that
 
+## Giving feedback on hits
+
+Press Esc in a match and turn on **Show hit areas**. Blue boxes can be hit, red boxes are hitting right now,
+orange ones are shots and explosions, and the dashed boxes on the ground show the reach in depth. A screenshot
+of a hit that felt wrong says more than a description.
+
 ## Where things are
 
 | Path | What it does |
 |---|---|
-| `src/sim/data.ts` | Fighters, moves, damage, timings. Edit this to tune the feel |
+| `src/sim/data.ts` | Fighters, moves, items, damage, timings. Edit this to tune the feel |
 | `src/sim/engine.ts` | The fight rules and bots |
 | `src/net/rollback.ts` | Hides lag by predicting, then rewinding and correcting |
 | `src/net/room.ts` | Room codes and the connection |
 | `src/render/` | Puppet fighters, arena, effects, sound |
 | `src/ui/`, `src/main.ts` | Controls, menus, main loop |
+
+`tests/reach.test.ts` fails if an attack reaches further or less far than the drawn hand, foot or tool, so
+change a pose and its hit area together.
 
 Two rules keep online play working:
 

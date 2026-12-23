@@ -5,7 +5,7 @@ import type { InputPacket } from './rollback';
 // After that, game traffic goes directly between the two computers.
 
 /** Raise this whenever the simulation or messages change, so mismatched versions refuse to play. */
-export const PROTOCOL = 2;
+export const PROTOCOL = 3;
 
 const PREFIX = 'rahina-brawl-';
 const LETTERS = 'ABCDEFGHJKLMNPRSTUVWXYZ';

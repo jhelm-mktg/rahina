@@ -16,7 +16,8 @@ export type FState =
 
 export type HitKind = 'stagger' | 'launch';
 export type HitFx = 'none' | 'burn' | 'freeze';
-export type ProjKind = 'stone' | 'steam' | 'crack' | 'hole' | 'ball' | 'shock';
+export type ProjKind = 'stone' | 'steam' | 'crack' | 'hole' | 'ball' | 'shock' | 'blast';
+export type ItemKind = 'crate' | 'gas' | 'shovel' | 'sausage' | 'coffee' | 'salmiakki';
 
 export interface HitInfo {
   dmg: number;
@@ -58,6 +59,8 @@ export interface MoveDef {
   /** move to switch to on touching the ground */
   land?: string;
   inv?: number;
+  /** where the body can be hit during this move, if not upright: back, front, bottom, top */
+  body?: [number, number, number, number];
 }
 
 export interface FighterDef {
@@ -71,6 +74,8 @@ export interface FighterDef {
   walk: number;
   run: number;
   jump: number;
+  /** half the width of the body, for getting hit */
+  girth: number;
   /** distance band in which bots like to use special 1 and special 2 */
   ai: { s1: [number, number]; s2: [number, number] };
   moves: Record<string, MoveDef>;
@@ -100,6 +105,13 @@ export interface Fighter {
   stop: number;
   burn: number;
   held: number;
+  /** frames left in which a block counts as a parry, and until a fresh block may parry again */
+  parry: number;
+  parryCd: number;
+  /** 1 from a fast leap until standing again, so leaps cannot be chained */
+  leapt: number;
+  /** frames of extra hitting power left */
+  pow: number;
   // input memory
   inp: number;
   prev: number;
@@ -136,10 +148,11 @@ export interface Proj {
 
 export interface Item {
   id: number;
-  k: 'crate' | 'sausage';
+  k: ItemKind;
   x: number; y: number; z: number;
   vx: number; vy: number; vz: number;
   st: 'ground' | 'held' | 'thrown';
+  /** who carries it, or who threw it */
   holder: number;
   team: number;
   hp: number;
